@@ -18,6 +18,13 @@ merged, tags the version and publishes the GitHub release. See
 [AGENTS.md § Releasing](./AGENTS.md#releasing). Entries for **v0.5.0 and earlier** were written by hand
 before release-please was adopted.
 
+## [0.39.2](https://github.com/ridi-oss/sqlglot-go/compare/v0.39.1...v0.39.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* remove local-dev replace directive from go.mod ([#107](https://github.com/ridi-oss/sqlglot-go/issues/107)) ([da53eda](https://github.com/ridi-oss/sqlglot-go/commit/da53edacf6f9816537e0beae2d14405fd3ddbd82))
+
 ## [0.39.1](https://github.com/ridi-oss/sqlglot-go/compare/v0.39.0...v0.39.1) (2026-11-17)
 
 
