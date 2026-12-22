@@ -18,6 +18,56 @@ merged, tags the version and publishes the GitHub release. See
 [AGENTS.md § Releasing](./AGENTS.md#releasing). Entries for **v0.5.0 and earlier** were written by hand
 before release-please was adopted.
 
+## [0.39.1](https://github.com/ridi-oss/sqlglot-go/compare/v0.39.0...v0.39.1) (2026-11-17)
+
+
+### Bug Fixes
+
+* **qualify:** bind unqualified columns by FROM position; an ambiguous name is not correlated ([#121](https://github.com/ridi-oss/sqlglot-go/issues/121)) ([e1917a0](https://github.com/ridi-oss/sqlglot-go/commit/e1917a0febc96d29142195ff5338bfeb0e23ba9d))
+* **qualify:** resolve HAVING and QUALIFY columns the way each engine does ([#123](https://github.com/ridi-oss/sqlglot-go/issues/123)) ([a9ddfac](https://github.com/ridi-oss/sqlglot-go/commit/a9ddfac4c3b95332294442479e467046a50456dc))
+
+## [0.39.0](https://github.com/ridi-oss/sqlglot-go/compare/v0.38.0...v0.39.0) (2026-11-14)
+
+
+### Features
+
+* add BigQuery dialect ([#119](https://github.com/ridi-oss/sqlglot-go/issues/119)) ([626d7ca](https://github.com/ridi-oss/sqlglot-go/commit/626d7ca69a29295db6af34a7c49939c73a156680))
+
+## [0.38.0](https://github.com/ridi-oss/sqlglot-go/compare/v0.37.4...v0.38.0) (2026-10-21)
+
+
+### Features
+
+* **tokens:** flag keyword and synthetic tokens ([#116](https://github.com/ridi-oss/sqlglot-go/issues/116)) ([024f70d](https://github.com/ridi-oss/sqlglot-go/commit/024f70d51828fb61f1dcf27df98f21c55701ace8))
+
+## [0.37.4](https://github.com/ridi-oss/sqlglot-go/compare/v0.37.3...v0.37.4) (2026-10-12)
+
+
+### Bug Fixes
+
+* **parser:** parse RETURNS TABLE (...) and PostgreSQL RETURNS SETOF ([#114](https://github.com/ridi-oss/sqlglot-go/issues/114)) ([e836199](https://github.com/ridi-oss/sqlglot-go/commit/e836199b77563f6467819202db953b6fee6fb023))
+
+## [0.37.3](https://github.com/ridi-oss/sqlglot-go/compare/v0.37.2...v0.37.3) (2026-10-12)
+
+
+### Bug Fixes
+
+* **parser:** parse repeated ADD CONSTRAINT and COMMENT ... IS NULL ([#112](https://github.com/ridi-oss/sqlglot-go/issues/112)) ([9da4b6b](https://github.com/ridi-oss/sqlglot-go/commit/9da4b6bbf2a7b24708bb4b1dada9ea3a9a179fe4))
+
+## [0.37.2](https://github.com/ridi-oss/sqlglot-go/compare/v0.37.1...v0.37.2) (2026-09-28)
+
+
+### Bug Fixes
+
+* **optimizer:** UNNEST ordinality column resolves after the alias-column pop ([#110](https://github.com/ridi-oss/sqlglot-go/issues/110)) ([c8019a6](https://github.com/ridi-oss/sqlglot-go/commit/c8019a652ce1222089ab89e3dc20610cb785abf9))
+
+## [0.37.1](https://github.com/ridi-oss/sqlglot-go/compare/v0.37.0...v0.37.1) (2026-09-28)
+
+
+### Bug Fixes
+
+* **parser:** PostgreSQL rejects UNNEST ... WITH OFFSET ([#108](https://github.com/ridi-oss/sqlglot-go/issues/108)) ([98bd9be](https://github.com/ridi-oss/sqlglot-go/commit/98bd9be80fbdc5607171a85c2a5e6e63b225d3e6))
+
 ## [0.37.0](https://github.com/ridi-oss/sqlglot-go/compare/v0.36.1...v0.37.0) (2026-09-14)
 
 

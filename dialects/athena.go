@@ -11,6 +11,7 @@ import (
 func Athena() *Dialect {
 	d := Base()
 	d.Name = "athena"
+	d.HavingIgnoresSelectAliases = true
 	// divergence: Athena folds quoted names too, matching Trino (presto.py:35).
 	d.NormalizationStrategy = CaseInsensitive
 	d.TokenizerFactory = newAthenaTokenizer
@@ -109,7 +110,9 @@ func newAthenaTokenizer() *tokens.Tokenizer {
 				}
 			}
 			if hive {
-				result = append(result, tokens.NewToken(tokens.HIVE_TOKEN_STREAM, ""))
+				marker := tokens.NewToken(tokens.HIVE_TOKEN_STREAM, "")
+				marker.Synthetic = true
+				result = append(result, marker)
 			}
 			result = append(result, routed...)
 			start = end + 1

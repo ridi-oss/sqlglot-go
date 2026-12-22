@@ -79,9 +79,14 @@ func qualifyColumns(expression exp.Expression, schemaArg schema.SchemaType, expa
 		scopeExpression := scope.Expression
 		isSelect := scopeExpression != nil && scopeExpression.Kind() == exp.KindSelect
 
+		scope.unblockColumns()
 		separatePseudocolumns(scope, pseudocolumns)
 
+		if d.HavingIgnoresSelectAliases && isSelect {
+			markNotAliasRefs(asExpression(scopeExpression.Arg("having")))
+		}
 		resolver := NewResolver(scope, s, infer)
+		resolver.havingSelectedOnly = d.HavingSeesOnlySelectedColumns
 		popTableColumnAliases(scope.CTEs())
 		popTableColumnAliases(scope.DerivedTables())
 		usingColumnTables := expandUsing(scope, resolver)
@@ -120,7 +125,8 @@ func qualifyColumns(expression exp.Expression, schemaArg schema.SchemaType, expa
 func ValidateQualifyColumns(expression exp.Expression, sql string) exp.Expression {
 	var allUnqualifiedColumns []exp.Expression
 	for _, scope := range traverseScopeForOptimizer(expression) {
-		if scope.Expression != nil && scope.Expression.Kind() == exp.KindSelect {
+		isSelect := scope.Expression != nil && scope.Expression.Kind() == exp.KindSelect
+		if isSelect {
 			unqualifiedColumns := scope.UnqualifiedColumns()
 			if externalColumns := scope.ExternalColumns(); len(externalColumns) > 0 && !scope.IsCorrelatedSubquery() && len(scope.Pivots()) == 0 {
 				column := externalColumns[0]
@@ -132,6 +138,12 @@ func ValidateQualifyColumns(expression exp.Expression, sql string) exp.Expressio
 				panic(&sqlerrors.OptimizeError{Msg: fmt.Sprintf("Column '%s' could not be resolved%s.", column.Name(), forTable)})
 			}
 			allUnqualifiedColumns = append(allUnqualifiedColumns, unqualifiedColumns...)
+		}
+		// Not covered above: an ambiguous struct root (`s.f`) or column of a VALUES or UNNEST item.
+		for _, column := range scope.Columns() {
+			if column.MetaGet("ambiguous") == true && (!isSelect || column.Text("table") != "") {
+				allUnqualifiedColumns = append(allUnqualifiedColumns, column)
+			}
 		}
 	}
 
@@ -148,7 +160,29 @@ func separatePseudocolumns(scope *Scope, pseudocolumns map[string]bool) {
 	if len(pseudocolumns) == 0 {
 		return
 	}
-	// TODO(slice 4c): port Pseudocolumn node replacement once pseudocolumn support exists.
+	// qualify_columns.py:173-192. Scopes collect only exact Column nodes, so a Pseudocolumn is
+	// neither qualified nor reported unresolved.
+	changed := false
+	isSelect := scope.Expression.Kind() == exp.KindSelect
+	for _, column := range scope.Columns() {
+		name := strings.ToUpper(column.Name())
+		if !pseudocolumns[name] {
+			continue
+		}
+		if name != "LEVEL" || (isSelect && scope.Expression.Arg("connect") != nil) {
+			args := exp.Args{}
+			for _, key := range exp.ArgKeys(exp.KindColumn) {
+				if v := column.Arg(key); v != nil {
+					args[key] = v
+				}
+			}
+			column.Replace(exp.New(exp.KindPseudocolumn, args))
+			changed = true
+		}
+	}
+	if changed {
+		scope.clearCache()
+	}
 }
 
 func popTableColumnAliases(derivedTables []exp.Expression) {
@@ -180,6 +214,7 @@ func orderedColumnNames(columns map[string]string, ordered []string, resolver *R
 }
 
 func expandUsing(scope *Scope, resolver *Resolver) map[string][]string {
+	resolver.mysqlHavingNames()
 	columns := map[string]string{}
 	updateSourceColumns := func(sourceName string) {
 		// onlyVisible: implicit (system) columns are not part of the row type, so NATURAL JOIN /
@@ -327,20 +362,48 @@ func expandUsing(scope *Scope, resolver *Resolver) map[string][]string {
 	}
 
 	if len(columnTables) > 0 {
+		merge := func(column exp.Expression, tables *orderedNameSet) {
+			var coalesceArgs []exp.Expression
+			for _, table := range tables.names {
+				coalesceArgs = append(coalesceArgs, exp.Column_(column.Name(), table, nil, nil, nil))
+			}
+			replacement := coalesce(coalesceArgs)
+			// TODO(slice 4c): STRUCT/PropertyEQ USING replacement.
+			if parent := column.Parent(); parent != nil && parent.Kind() == exp.KindSelect {
+				replacement = exp.AliasExpr(replacement, column.Name(), false)
+			}
+			scope.Replace(column, replacement)
+		}
+		seen := map[exp.Expression]bool{}
 		for _, column := range scope.Columns() {
+			seen[column] = true
 			if column.Text("table") == "" {
 				if tables := columnTables[column.Name()]; tables != nil {
-					var coalesceArgs []exp.Expression
-					for _, table := range tables.names {
-						coalesceArgs = append(coalesceArgs, exp.Column_(column.Name(), table, nil, nil, nil))
+					if sight, table, nested := resolver.mysqlHaving(column); sight == havingHides {
+						continue
+					} else if sight == havingUnsure && outerHasColumn(scope, resolver, column.Name()) {
+						scope.blockColumn(column)
+						continue
+					} else if table != "" && !nested {
+						column.Set("table", exp.ToIdentifier(table))
+						continue
 					}
-					replacement := coalesce(coalesceArgs)
-					if parent := column.Parent(); parent != nil && parent.Kind() == exp.KindSelect {
-						replacement = exp.AliasExpr(replacement, column.Name(), false)
-					} else {
-						// TODO(slice 4c): STRUCT/PropertyEQ USING replacement.
-					}
-					scope.Replace(column, replacement)
+					merge(column, tables)
+				}
+			}
+		}
+		// Scope.Columns leaves out a HAVING column named like a select item; in MySQL it is the
+		// merged column inside an aggregate, and otherwise unless a select alias has the name.
+		if having := asExpression(scope.Expression.Arg("having")); having != nil && resolver.havingSelectedOnly {
+			for _, column := range walkInScope(having, nil) {
+				tables := columnTables[column.Name()]
+				if column.Kind() != exp.KindColumn || column.Text("table") != "" || seen[column] || tables == nil {
+					continue
+				}
+				if _, table, _ := resolver.mysqlHaving(column); table != "" {
+					column.Set("table", exp.ToIdentifier(table))
+				} else if resolver.mysqlAggregateArg(column, having) || !resolver.havingAliases[strings.ToLower(column.Name())] {
+					merge(column, tables)
 				}
 			}
 		}
@@ -385,13 +448,24 @@ func expandAliasRefsInScope(scope *Scope, resolver *Resolver, dialect *dialects.
 			if expandOnlyGroupBy && isGroupBy && column.Parent() != node {
 				continue
 			}
+			sight, selectedTable, _ := resolver.mysqlHaving(column)
+			if column.MetaGet(notAliasRef) == true || sight == havingHides || (sight == havingUnsure && column.MetaGet("ambiguous") == true) {
+				continue
+			}
 
 			skipReplace := false
 			var table exp.Expression
 			if resolveTable && column.Text("table") == "" {
 				table = resolver.GetTable(column.Name())
+				if table == nil && selectedTable != "" {
+					table = exp.ToIdentifier(selectedTable)
+				}
 			}
 			alias, hasAlias := aliasToExpression[column.Name()]
+			if !hasAlias && resolver.havingSelectedOnly {
+				// MySQL matches a select alias without regard to case.
+				alias, hasAlias = aliasToExpression[strings.ToLower(column.Name())]
+			}
 			aliasExpr := alias.expression
 
 			if hasAlias && aliasExpr != nil {
@@ -399,6 +473,10 @@ func expandAliasRefsInScope(scope *Scope, resolver *Resolver, dialect *dialects.
 				// into a GROUP BY, nor into another (non-window) aggregate.
 				skipReplace = findInScope(aliasExpr, exp.TraitAggFunc) != nil &&
 					(isGroupBy || (findAncestorTrait(column, exp.TraitAggFunc) != nil && !ancestorBeforeSelectIsWindow(column)))
+
+				if isHaving && table != nil && resolver.mysqlAggregateArg(column, node) {
+					skipReplace = true
+				}
 
 				if (isHaving || isQualify) && dialect.ProjectionAliasesShadowSourceNames {
 					for _, node := range aliasExpr.FindAll(exp.KindColumn) {
@@ -409,16 +487,12 @@ func expandAliasRefsInScope(scope *Scope, resolver *Resolver, dialect *dialects.
 						}
 					}
 				}
-			} else if dialect.ProjectionAliasesShadowSourceNames && (isGroupBy || isHaving || isQualify) {
-				columnTable := column.Text("table")
-				if table != nil {
-					columnTable = table.Name()
-				}
-				if projections[columnTable] {
-					column.Replace(exp.ToIdentifier(column.Name()))
-					replaced = true
-					return
-				}
+			}
+
+			// divergence (DEVIATIONS §1.27): WHERE cannot see a select alias, so a name an outer
+			// query has is a correlated column; upstream (qualify_columns.py:383-401) expands the alias.
+			if hasAlias && node.Kind() == exp.KindWhere && column.Text("table") == "" && outerHasColumn(scope, resolver, column.Name()) {
+				continue
 			}
 
 			if table != nil && (!hasAlias || skipReplace) {
@@ -446,6 +520,9 @@ func expandAliasRefsInScope(scope *Scope, resolver *Resolver, dialect *dialects.
 		replaceColumns(projection, false, false)
 		if projection.Kind() == exp.KindAlias {
 			aliasToExpression[projection.Alias()] = aliasRef{expression: projection.This(), index: i + 1}
+			if _, ok := aliasToExpression[strings.ToLower(projection.Alias())]; !ok && resolver.havingSelectedOnly {
+				aliasToExpression[strings.ToLower(projection.Alias())] = aliasRef{expression: projection.This(), index: i + 1}
+			}
 		}
 	}
 
@@ -493,6 +570,27 @@ func expandAliasRefsInScope(scope *Scope, resolver *Resolver, dialect *dialects.
 	if dialect.SupportsAliasRefsInJoinConditions {
 		for _, join := range expressionsFor(expression, "joins") {
 			replaceColumns(join, false, false)
+		}
+	}
+
+	// qualify_columns.py:455-473: in BigQuery's GROUP BY/HAVING/QUALIFY a qualifier that collides
+	// with a projection alias resolves to the projection, so such columns stay qualified and are
+	// marked shadow; the generator renders them bare.
+	if dialect.ProjectionAliasesShadowSourceNames {
+		for _, key := range []string{"group", "having", "qualify"} {
+			clause := asExpression(expression.Arg(key))
+			if clause == nil {
+				continue
+			}
+			for _, column := range findAllInScope(clause, exp.KindColumn) {
+				if column.Text("table") != "" && column.Text("schema") == "" {
+					if projections[column.Text("table")] {
+						column.Set("shadow", true)
+					} else {
+						column.Set("shadow", nil)
+					}
+				}
+			}
 		}
 	}
 
@@ -673,7 +771,9 @@ func convertColumnsToDots(scope *Scope, resolver *Resolver) {
 		}
 
 		columnTable := column.Text("table")
-		if columnTable != "" && !selectedSources[columnTable] && (scope.Parent == nil || scope.Parent.Sources[columnTable] == nil || !scope.IsCorrelatedSubquery()) {
+		// divergence (DEVIATIONS §1.27): upstream (qualify_columns.py:612-613) checks the direct
+		// parent's sources only, so `o.q` naming a table two queries out reads a local column `o`.
+		if columnTable != "" && !selectedSources[columnTable] && (!outerHasSource(scope, columnTable) || !scope.IsCorrelatedSubquery()) {
 			parts := column.Parts()
 			if len(parts) == 0 {
 				continue
@@ -689,9 +789,13 @@ func convertColumnsToDots(scope *Scope, resolver *Resolver) {
 				}
 				root = parts[0]
 				parts = parts[1:]
-			} else if table := resolver.GetTable(root.Name()); table != nil {
+			} else if table := resolver.getTableAt(root.Name(), column); table != nil {
 				columnTableExpression = table
 			} else {
+				// `s.f` with two visible sources that have `s`: no outer query may claim `s` as its column.
+				if outerHasColumn(scope, resolver, root.Name()) && !outerHasSource(scope, columnTable) && resolver.visibleCount(resolver.visibility(column), root.Name()) > 1 {
+					scope.blockColumn(column)
+				}
 				continue
 			}
 
@@ -725,15 +829,34 @@ func qualifyColumnsInScope(scope *Scope, resolver *Resolver, allowPartialQualifi
 		}
 
 		if columnTable == "" {
-			if len(scope.Pivots()) > 0 && column.FindAncestor(exp.KindPivot) == nil {
+			sight, selectedTable, _ := resolver.mysqlHaving(column)
+			if sight == havingHides || column.MetaGet("ambiguous") == true {
+				continue
+			}
+			// Only a lone pivoted source certainly owns the column; with joins, resolve normally.
+			if len(scope.Pivots()) > 0 && len(scope.SelectedSources()) == 1 && column.FindAncestor(exp.KindPivot) == nil {
 				column.Set("table", exp.ToIdentifier(scope.Pivots()[len(scope.Pivots())-1].Alias()))
 				continue
 			}
 
 			table := resolver.GetTable(column)
+			if table == nil && selectedTable != "" {
+				table = exp.ToIdentifier(selectedTable)
+			}
+			// FROM or the outer query, depending on whether the call is an aggregate: fail.
+			if table != nil && sight == havingUnsure && outerHasColumn(scope, resolver, columnName) {
+				scope.blockColumn(column)
+				continue
+			}
 			if table != nil {
 				if source, ok := scope.Sources[table.Name()].(*Scope); ok && source.ColumnIndex()[column] {
 					continue
+				}
+				// Outside its PIVOT a pivoted table is known by the pivot's alias.
+				if node := scope.SelectedSources()[table.Name()].Node; node != nil && column.FindAncestor(exp.KindPivot) == nil {
+					if pivots := expressionsFor(node, "pivots"); len(pivots) > 0 && pivots[len(pivots)-1].Alias() != "" {
+						table = exp.ToIdentifier(pivots[len(pivots)-1].Alias())
+					}
 				}
 				column.Set("table", table)
 			} else if resolver.dialect.TablesReferenceableAsColumns && len(column.Parts()) == 1 {
@@ -741,18 +864,76 @@ func qualifyColumnsInScope(scope *Scope, resolver *Resolver, allowPartialQualifi
 					scope.Replace(column, exp.TableColumn(exp.Args{"this": column.This()}))
 				}
 			}
+			if table == nil && resolver.ambiguous(column) && !usingMerges(scope, resolver, column) {
+				scope.blockColumn(column)
+			}
 		}
 	}
 
 	for _, pivot := range scope.Pivots() {
 		for _, column := range pivot.FindAll(exp.KindColumn) {
 			if column.Text("table") == "" && resolver.AllColumns()[column.Name()] {
-				if table := resolver.GetTable(column.Name()); table != nil {
+				if table := resolver.getTableAt(column.Name(), column); table != nil {
 					column.Set("table", table)
 				}
 			}
 		}
 	}
+}
+
+// usingMerges reports whether an enclosing query's USING or NATURAL joins merge every visible
+// source of the column into one, as for `(a JOIN b USING (p)) CROSS JOIN LATERAL (SELECT p)`; that
+// query's USING expansion then resolves it.
+func usingMerges(scope *Scope, resolver *Resolver, column exp.Expression) bool {
+	merges := 0
+	for parent := scope.Parent; parent != nil; parent = parent.Parent {
+		if parent.Expression == nil || parent.Expression.Kind() != exp.KindSelect {
+			continue
+		}
+		for _, join := range parent.FindAll(exp.KindJoin) {
+			natural := join.Text("method") == "NATURAL"
+			for _, using := range expressionsFor(join, "using") {
+				natural = natural || using.Name() == column.Name()
+			}
+			if natural {
+				merges++
+			}
+		}
+	}
+	return merges > 0 && merges >= resolver.visibleCount(resolver.visibility(column), column.Name())-1
+}
+
+// markNotAliasRefs marks the unqualified columns of a HAVING that cannot name a select alias
+// (DEVIATIONS §1.27), so they resolve like any other column.
+func markNotAliasRefs(having exp.Expression) {
+	for _, column := range walkInScope(having, nil) {
+		if column.Kind() == exp.KindColumn && column.Text("table") == "" {
+			column.Meta()[notAliasRef] = true
+		}
+	}
+}
+
+// outerHasSource reports whether an enclosing query has a source of that name.
+func outerHasSource(scope *Scope, name string) bool {
+	for parent := scope.Parent; parent != nil; parent = parent.Parent {
+		if _, ok := parent.Sources[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// outerHasColumn reports whether a query enclosing a correlated scope has a column of this name.
+func outerHasColumn(scope *Scope, resolver *Resolver, name string) bool {
+	if !scope.canBeCorrelated {
+		return false
+	}
+	for parent := scope.Parent; parent != nil; parent = parent.Parent {
+		if NewResolver(parent, resolver.schema, false).AllColumns()[name] {
+			return true
+		}
+	}
+	return false
 }
 
 // hasDuplicateName reports whether a source column list exposes the same name twice.
@@ -828,8 +1009,12 @@ func expandStarsInScope(scope *Scope, resolver *Resolver, usingColumnTables map[
 					addRenameColumns(expression.This(), tableKeys, renameColumns)
 					ilikePattern = addILikeColumns(expression.This())
 				}
-			} else if expression.Kind() == exp.KindDot {
-				// TODO(slice 4c): struct star expansion for BigQuery/RisingWave.
+			} else if expression.Kind() == exp.KindDot && dialect.SupportsStructStarExpansion {
+				// qualify_columns.py:902-912. RisingWave's parenthesized form is out of scope.
+				if structFields := expandStructStarsNoParens(expression, scope, resolver); len(structFields) > 0 {
+					newSelections = append(newSelections, structFields...)
+					continue
+				}
 			}
 		}
 
@@ -1118,4 +1303,78 @@ func isConstant(expression exp.Expression) bool {
 	default:
 		return false
 	}
+}
+
+// dotParts ports Dot.parts: the flattened catalog/schema/table/column/field parts.
+func dotParts(e exp.Expression) []exp.Expression {
+	switch e.Kind() {
+	case exp.KindDot:
+		return append(dotParts(e.This()), e.Expr())
+	case exp.KindColumn:
+		return e.Parts()
+	}
+	return []exp.Expression{e}
+}
+
+// expandStructStarsNoParens ports _expand_struct_stars_no_parens (qualify_columns.py:729-779):
+// BigQuery's t.struct_col.* flattens the struct's fields. The struct type comes from the schema
+// (resolver lookup) where upstream reads the annotated column type.
+func expandStructStarsNoParens(expression exp.Expression, scope *Scope, resolver *Resolver) []exp.Expression {
+	// divergence: upstream expands `s.* EXCEPT/REPLACE (...)` and drops the modifier, losing the
+	// replacement's columns; leave such a star unexpanded.
+	if star := expression.Expr(); star != nil && (truthy(star.Arg("except_")) || truthy(star.Arg("replace")) || truthy(star.Arg("rename"))) {
+		return nil
+	}
+	dotColumn := expression.Find(exp.KindColumn)
+	if dotColumn == nil || dotColumn.Text("table") == "" {
+		return nil
+	}
+	source, ok := scope.Sources[dotColumn.Text("table")]
+	if !ok {
+		return nil
+	}
+	kind := resolver.getColumnTypeFromScope(source, dotColumn)
+	if !exp.IsType(kind, exp.DTypeStruct) {
+		return nil
+	}
+
+	parts := dotParts(expression)
+	partsBetween := parts[1 : len(parts)-1]
+	for _, part := range partsBetween[1:] {
+		var next exp.Expression
+		for _, field := range expressionsFor(kind, "expressions") {
+			if this := field.This(); this == nil || this.Kind() != exp.KindIdentifier {
+				return nil
+			}
+			if field.Name() == part.Name() && exp.IsType(asExpression(field.Arg("kind")), exp.DTypeStruct) {
+				next = asExpression(field.Arg("kind"))
+				break
+			}
+		}
+		if next == nil {
+			return nil
+		}
+		kind = next
+	}
+
+	taken := map[string]bool{}
+	var selections []exp.Expression
+	for _, field := range expressionsFor(kind, "expressions") {
+		this := field.This()
+		if this == nil || this.Kind() != exp.KindIdentifier || taken[field.Name()] {
+			return nil
+		}
+		taken[field.Name()] = true
+		chain := make([]exp.Expression, 0, len(partsBetween)+1)
+		for _, part := range partsBetween {
+			chain = append(chain, part.Copy())
+		}
+		chain = append(chain, this.Copy())
+		column := exp.Column(exp.Args{"this": chain[0], "table": asExpression(dotColumn.Arg("table")).Copy()})
+		if len(chain) > 1 {
+			column = exp.DotBuild(append([]exp.Expression{column}, chain[1:]...))
+		}
+		selections = append(selections, exp.New(exp.KindAlias, exp.Args{"this": column, "alias": this.Copy()}))
+	}
+	return selections
 }
